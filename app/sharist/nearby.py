@@ -3,7 +3,7 @@
 # Ablauf: ConnectionRequest → UKEY2 (P-256) → ConnectionResponse → ab da AES-256-CBC + HMAC (SecureMessage) →
 # PairedKey-Rituale → Introduction (Dateiliste) → Zustimmung → Datei-Häppchen.
 # Keine GTK-Abhängigkeit: Rückmeldungen gehen an ein Listener-Objekt (aus Threads – die UI muss selbst umleiten).
-import base64, hashlib, hmac, os, queue, random, re, socket, string, struct, sys, threading, time
+import base64, hashlib, hmac, os, queue, random, re, shutil, socket, string, struct, subprocess, sys, threading, time
 
 from cryptography.hazmat.primitives import hashes, padding
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -65,6 +65,58 @@ def endpoint_info(name, device_type=3, identity=None):
     """1 Byte Typ/Sichtbarkeit, 16 Zufallsbytes, Name mit Längenbyte."""
     raw = name.encode()[:255]
     return bytes([device_type << 1]) + (identity or os.urandom(16)) + bytes([len(raw)]) + raw
+
+
+HOTSPOT_CON = "sharist-hotspot"
+
+
+def _nm(*args, timeout=30):
+    return subprocess.run(["nmcli", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def hotspot_up():
+    """Eigenen WLAN-Hotspot öffnen (NetworkManager) → {ssid, password, gateway, prev} oder None.
+    Die WLAN-Karte kann nur eins: das bisherige WLAN ist währenddessen getrennt."""
+    try:
+        dev = next((l.split(":")[0] for l in _nm("-t", "-f", "DEVICE,TYPE", "dev").stdout.splitlines()
+                    if l.split(":")[1:2] == ["wifi"]), None)
+        if not dev:
+            return None
+        prev = next((l.rsplit(":", 1)[0] for l in _nm("-t", "-f", "NAME,DEVICE", "con", "show", "--active").stdout.splitlines()
+                     if l.endswith(":" + dev)), None)
+        ssid = "sharist-" + os.urandom(2).hex()
+        pw = "".join(random.SystemRandom().choice(string.ascii_letters + string.digits) for _ in range(16))
+        r = _nm("dev", "wifi", "hotspot", "ifname", dev, "con-name", HOTSPOT_CON, "ssid", ssid, "password", pw)
+        if r.returncode:
+            log(f"hotspot: {(r.stderr or r.stdout).strip()[:160]}")
+            hotspot_down({"prev": prev})
+            return None
+        gw = None
+        for _ in range(20):
+            m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)/", subprocess.run(["ip", "-4", "addr", "show", dev],
+                                                                          capture_output=True, text=True).stdout)
+            if m:
+                gw = m.group(1)
+                break
+            time.sleep(0.25)
+        if not gw:
+            hotspot_down({"prev": prev})
+            return None
+        return {"ssid": ssid, "password": pw, "gateway": gw, "prev": prev}
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"hotspot: {e!r}")
+        return None
+
+
+def hotspot_down(creds):
+    try:
+        _nm("con", "down", HOTSPOT_CON)
+        _nm("con", "delete", HOTSPOT_CON)
+        if creds.get("prev"):
+            _nm("con", "up", "id", creds["prev"], timeout=40)
+        log("hotspot aus")
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"hotspot aus: {e!r}")
 
 
 def parse_endpoint_info(data):
@@ -447,7 +499,7 @@ class Connection(threading.Thread):
             self.on_disconnect()
             self.close()
         elif t == off.V1Frame.BANDWIDTH_UPGRADE_NEGOTIATION:
-            log(f"upgrade-rahmen außer der reihe: {f.v1.bandwidth_upgrade_negotiation.event_type}")
+            log(f"upgrade-rahmen außer der reihe: {f.v1.bandwidth_upgrade_negotiation}")
 
     def on_bytes(self, pid, data):
         return False
@@ -519,6 +571,7 @@ class Inbound(Connection):
             raise ShareError("unerwarteter anfang")
         name, dtype, _ = parse_endpoint_info(f.v1.connection_request.endpoint_info)
         self.peer_eid = f.v1.connection_request.endpoint_id
+        log(f"handy kann: {[off.ConnectionRequestFrame.Medium.Name(m) for m in f.v1.connection_request.mediums]}")
         self.t.peer = name or f.v1.connection_request.endpoint_name or "unbekannt"
         log(f"eingehend von {self.t.peer} ({self.peer_eid}) über {self.t.address}")
         self.t.peer_type = dtype
@@ -556,7 +609,7 @@ class Inbound(Connection):
         self.paired_key_encryption()
         self.stage = "pke"
         self.changed()
-        if getattr(self.sock, "is_ble", False):
+        if getattr(self.sock, "is_ble", False) and not os.environ.get("SHARIST_NO_BWU"):
             try:
                 self.upgrade_wifi()
             except (ShareError, ConnectionError):
@@ -564,8 +617,13 @@ class Inbound(Connection):
             except Exception as e:
                 log(f"wlan-upgrade fehlgeschlagen, bleibe bei bluetooth: {e!r}")
         self.sock.settimeout(None)
-        while not self.closed:
-            self.handle_secure(self.recv_frame())
+        try:
+            while not self.closed:
+                self.handle_secure(self.recv_frame())
+        finally:
+            if getattr(self, "hotspot", None):
+                hotspot_down(self.hotspot)
+                self.hotspot = None
 
     # --- Bluetooth → WLAN (Bandwidth-Upgrade) ---
     @staticmethod
@@ -580,16 +638,37 @@ class Inbound(Connection):
         if not ips or not port:
             log("kein wlan – übertragung bleibt bei bluetooth")
             return
+        info = B.UpgradePathInfo(medium=B.UpgradePathInfo.WIFI_LAN, supports_client_introduction_ack=True)
+        info.wifi_lan_socket.ip_address = ips[0]
+        info.wifi_lan_socket.wifi_port = port
+        log(f"biete wlan an: {socket.inet_ntoa(ips[0])}:{port}")
+        tcp = self._offer(info)
+        if not tcp and shutil.which("nmcli") and shutil.which("dnsmasq"):   # NetworkManager braucht dnsmasq fürs DHCP
+            # Gast-WLANs (Flughafen, Uni) trennen die Geräte voneinander → Laptop macht kurz einen eigenen Hotspot auf
+            creds = hotspot_up()
+            if creds:
+                self.hotspot = creds
+                info = B.UpgradePathInfo(medium=B.UpgradePathInfo.WIFI_HOTSPOT, supports_client_introduction_ack=True)
+                hc = info.wifi_hotspot_credentials
+                hc.ssid, hc.password, hc.port, hc.gateway = creds["ssid"], creds["password"], port, creds["gateway"]
+                log(f"biete hotspot an: {creds['ssid']} {creds['gateway']}:{port}")
+                tcp = self._offer(info)
+                if not tcp:
+                    hotspot_down(creds)
+                    self.hotspot = None
+        if not tcp:
+            return
+        self._switch(tcp)
+
+    def _offer(self, info):
+        """Upgrade-Weg anbieten und auf den WLAN-Socket des Handys warten → Socket oder None."""
+        B = off.BandwidthUpgradeNegotiationFrame
         q = queue.Queue()
         self.engine.bwu_wait[self.peer_eid] = q
+        tcp = None
         try:
-            info = B.UpgradePathInfo(medium=B.UpgradePathInfo.WIFI_LAN, supports_client_introduction_ack=True)
-            info.wifi_lan_socket.ip_address = ips[0]
-            info.wifi_lan_socket.wifi_port = port
             self.send_offline(self.bwu(B.UPGRADE_PATH_AVAILABLE, upgrade_path_info=info))
-            log(f"biete wlan an: {socket.inet_ntoa(ips[0])}:{port}")
             end = time.time() + 30
-            tcp = None
             while time.time() < end and not self.closed:
                 try:
                     tcp, _first = q.get(timeout=0.2)
@@ -601,16 +680,19 @@ class Inbound(Connection):
                     if f.v1.type == off.V1Frame.BANDWIDTH_UPGRADE_NEGOTIATION:
                         ev = f.v1.bandwidth_upgrade_negotiation.event_type
                         if ev == B.UPGRADE_FAILURE:
-                            log("handy meldet upgrade-fehler – bleibe bei bluetooth")
-                            return
+                            log("handy meldet upgrade-fehler")
+                            return None
                         log(f"upgrade-ereignis {ev} beim warten")
                     else:
                         self.dispatch(f)
         finally:
             self.engine.bwu_wait.pop(self.peer_eid, None)
         if not tcp:
-            log("handy kam nicht übers wlan – bleibe bei bluetooth")
-            return
+            log("handy kam nicht übers wlan")
+        return tcp
+
+    def _switch(self, tcp):
+        B = off.BandwidthUpgradeNegotiationFrame
         tcp.settimeout(10)
         ack = self.bwu(B.CLIENT_INTRODUCTION_ACK, client_introduction_ack=B.ClientIntroductionAck()).SerializeToString()
         tcp.sendall(struct.pack(">I", len(ack)) + ack)

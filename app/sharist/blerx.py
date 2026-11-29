@@ -91,11 +91,14 @@ def full_advert(endpoint_id, einfo, token):
 
 
 def advert_header(full):
-    """17-Byte-Kopf (passt in klassische Werbung): Version 2, „voll auch erweitert“, 1 Slot, Bloom, Hash."""
+    """15-Byte-Kopf (passt in klassische Werbung): Version 2, „voll auch erweitert“, 1 Slot, Bloom, Hash.
+    Ohne PSM-Bytes: so am 21.10. mit dem echten Pixel 9 getestet; die 17-Byte-Fassung (29.10.) wurde nie gefunden."""
     dummy = os.urandom(128)
     h = hashlib.sha256(dummy).digest()[:4]
     h = hashlib.sha256(h + full).digest()[:4]
-    return bytes([(2 << 5) | 0x10 | 1]) + bloom([dummy, SERVICE_ID]) + h + b"\x00\x00"   # PSM 0 (neuere Handys erwarten die 2 Bytes)
+    # KEIN 0x10-Bit („volle Anzeige auch erweitert“): sonst wartet das Handy auf die erweiterte Werbung statt per GATT
+    # zu lesen – und die kommt beim Pixel 9 nie an (google/nearby discovered_peripheral_tracker.cc, getestet 25.11.)
+    return bytes([(2 << 5) | 1]) + bloom([dummy, SERVICE_ID]) + h
 
 
 # ---------------- WeaveSocket: socket-artig für nearby.Connection ----------------
@@ -259,6 +262,7 @@ class BleReceiver:
       <property name="Type" type="s" access="read"/><property name="ServiceUUIDs" type="as" access="read"/>
       <property name="ServiceData" type="a{sv}" access="read"/><property name="Discoverable" type="b" access="read"/>
       <property name="MinInterval" type="u" access="read"/><property name="MaxInterval" type="u" access="read"/>
+      <property name="Includes" type="as" access="read"/>
     </interface></node>"""
 
     def __init__(self, engine):
@@ -368,6 +372,8 @@ class BleReceiver:
                      "ServiceUUIDs": GLib.Variant("as", [FEF3]),
                      "ServiceData": GLib.Variant("a{sv}", {FEF3: GLib.Variant("ay", data)}),
                      "Discoverable": GLib.Variant("b", True)}
+            if i == 1:        # Kopf: Sendeleistung mitschicken – ohne schätzt das Pixel „too far away“ (Log 25.11.)
+                props["Includes"] = GLib.Variant("as", ["tx-power"])
             if self.fast:
                 props["MinInterval"] = GLib.Variant("u", 100)
                 props["MaxInterval"] = GLib.Variant("u", 150)
@@ -385,6 +391,10 @@ class BleReceiver:
         except Exception as e:
             msg = getattr(e, "message", str(e))
             log(f"werbung {'voll' if i == 0 else 'kopf'}: {msg}")
+            # BlueZ lehnt das Erneuern manchmal ab (alter Platz noch nicht frei) → sonst bleibt der Laptop unsichtbar
+            if i == 1 and not self.session and self.regs:
+                from gi.repository import GLib
+                GLib.timeout_add_seconds(5, lambda: (self.regs and not self.session and self._advertise(), False)[1])
             if self.fast and ("Interval" in msg or "Invalid" in msg):
                 self.fast = False         # MinInterval/MaxInterval sind in BlueZ experimentell
                 from gi.repository import GLib
